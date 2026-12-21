@@ -1,0 +1,144 @@
+#!/bin/bash
+
+APP_DIR="${TRIM_APPDEST:-$(cd "$(dirname "$0")/.." && pwd)/target}"
+VAR_DIR="${TRIM_PKGVAR:-$(cd "$(dirname "$0")/.." && pwd)/var}"
+
+BIN_ENGINE="${APP_DIR}/bin/stockdb"
+BIN_UI="${APP_DIR}/bin/ui_server.py"
+TPL_CONF="${APP_DIR}/etc/stockdb.conf.tpl"
+TPL_URL="${APP_DIR}/etc/sync_url.txt.tpl"
+
+CONF_FILE="${VAR_DIR}/stockdb.conf"
+URL_FILE="${VAR_DIR}/sync_url.txt"
+ENGINE_PID_FILE="${VAR_DIR}/stockdb.pid"
+UI_PID_FILE="${VAR_DIR}/ui.pid"
+UI_LOG="${VAR_DIR}/ui.log"
+
+log_msg() {
+    mkdir -p "${VAR_DIR}"
+    echo "$(date '+%Y-%m-%d %H:%M:%S') [cmd] $1" >> "${UI_LOG}"
+}
+
+ensure_config() {
+    mkdir -p "${VAR_DIR}" "${VAR_DIR}/data" "${VAR_DIR}/data1" "${VAR_DIR}/mydb"
+    if [ ! -f "${CONF_FILE}" ] && [ -f "${TPL_CONF}" ]; then
+        sed "s|__DATA_DIR__|${VAR_DIR}|g" "${TPL_CONF}" > "${CONF_FILE}"
+    fi
+    if [ ! -f "${URL_FILE}" ] && [ -f "${TPL_URL}" ]; then
+        cp "${TPL_URL}" "${URL_FILE}"
+    fi
+}
+
+is_engine_running() {
+    [ -r "${ENGINE_PID_FILE}" ] || return 1
+    local pid
+    pid=$(head -n 1 "${ENGINE_PID_FILE}" 2>/dev/null | tr -d '[:space:]')
+    [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null || return 1
+    local exe
+    exe=$(readlink "/proc/${pid}/exe" 2>/dev/null || true)
+    case "${exe}" in
+        */stockdb) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+is_ui_running() {
+    [ -r "${UI_PID_FILE}" ] || return 1
+    local pid
+    pid=$(head -n 1 "${UI_PID_FILE}" 2>/dev/null | tr -d '[:space:]')
+    [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null || return 1
+    grep -qa "ui_server.py" "/proc/${pid}/cmdline" 2>/dev/null
+}
+
+stop_one() {
+    local pidfile="$1"
+    local name="$2"
+    local wait_max="${3:-15}"
+    [ -r "${pidfile}" ] || return 0
+    local pid
+    pid=$(head -n 1 "${pidfile}" 2>/dev/null | tr -d '[:space:]')
+    if [ -z "${pid}" ] || ! kill -0 "${pid}" 2>/dev/null; then
+        rm -f "${pidfile}"
+        return 0
+    fi
+    log_msg "Stopping ${name} (pid=${pid})..."
+    kill -TERM "${pid}" 2>/dev/null || true
+    local i=0
+    while kill -0 "${pid}" 2>/dev/null && [ "${i}" -lt "${wait_max}" ]; do
+        sleep 1
+        i=$((i + 1))
+    done
+    if kill -0 "${pid}" 2>/dev/null; then
+        log_msg "Force killing ${name} (pid=${pid})..."
+        kill -KILL "${pid}" 2>/dev/null || true
+        sleep 1
+    fi
+    rm -f "${pidfile}"
+}
+
+start_all() {
+    ensure_config
+    if ! is_engine_running; then
+        rm -f "${ENGINE_PID_FILE}"
+        log_msg "Starting stockdb engine..."
+        (
+            cd "${VAR_DIR}" || exit 1
+            nohup "${BIN_ENGINE}" "${CONF_FILE}" >> "${UI_LOG}" 2>&1 &
+            echo "$!" > "${ENGINE_PID_FILE}"
+        )
+        sleep 1
+        if ! is_engine_running; then
+            log_msg "ERROR: stockdb failed to start"
+            return 1
+        fi
+    fi
+
+    if ! is_ui_running; then
+        rm -f "${UI_PID_FILE}"
+        log_msg "Starting Free-StockDB UI server on :7898..."
+        FREE_STOCKDB_VAR="${VAR_DIR}" \
+        FREE_STOCKDB_BIN="${APP_DIR}/bin" \
+        FREE_STOCKDB_UI_DIR="${APP_DIR}/ui" \
+        FREE_STOCKDB_UI_PORT=7898 \
+        FREE_STOCKDB_ENGINE_PORT=7899 \
+        nohup python3 "${BIN_UI}" >> "${UI_LOG}" 2>&1 &
+        echo "$!" > "${UI_PID_FILE}"
+        sleep 1
+        if ! is_ui_running; then
+            log_msg "ERROR: ui_server.py failed to start"
+            return 1
+        fi
+    fi
+    return 0
+}
+
+stop_all() {
+    stop_one "${UI_PID_FILE}" "ui_server" 8
+    stop_one "${ENGINE_PID_FILE}" "stockdb" 15
+    return 0
+}
+
+status_all() {
+    is_engine_running && is_ui_running
+}
+
+case "$1" in
+start)
+    start_all
+    exit $?
+    ;;
+stop)
+    stop_all
+    exit $?
+    ;;
+status)
+    if status_all; then
+        exit 0
+    else
+        exit 3
+    fi
+    ;;
+*)
+    exit 1
+    ;;
+esac

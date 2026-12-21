@@ -870,6 +870,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send(502, f"stockdb 查询失败: {exc}")
 
     def _sync(self):
+        if os.environ.get("STOCKDB_NATIVE_SYNC") == "1":
+            self._read_json()
+            self._send(409, json.dumps({"msg": "请在飞牛 Free-StockDB 原生面板执行同步"}))
+            return
         if _sync_state["running"]:
             self._send(200, json.dumps({"msg": "同步已在运行中，请等待完成"}))
             return
@@ -915,6 +919,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _container_restart(self):
         """重启 stockdb 进程（系统页按钮，前端已二次确认）。"""
+        if os.environ.get("STOCKDB_NATIVE_SYNC") == "1":
+            self._send(409, json.dumps({"msg": "请在飞牛应用中心管理 Free-StockDB"}))
+            return
         if _sync_state["running"]:
             self._send(200, json.dumps({"msg": "同步进行中，请勿重启 stockdb"}))
             return

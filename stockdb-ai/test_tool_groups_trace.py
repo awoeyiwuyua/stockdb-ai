@@ -6,6 +6,7 @@ tools/call 响应与日志携带 trace_id、日检记录自动 trace_id。
 import json
 import sys
 import unittest
+from datetime import datetime
 from unittest import mock
 
 from interfaces.mcp import stockdb_mcp_server as server
@@ -108,7 +109,9 @@ class TraceIdTest(unittest.TestCase):
         import config
         from storage import records
         tmp = tempfile.mkdtemp(prefix="test_trace_")
-        with mock.patch.object(config, "DATA_DIR", Path(tmp)):
+        with (mock.patch.object(config, "DATA_DIR", Path(tmp)),
+              mock.patch.object(records, "datetime") as clock):
+            clock.now.return_value = datetime(2026, 8, 16)
             records.append({"date": "20260816", "task": "close", "ok": True})
             recs = records.recent(1)
         self.assertEqual(len(recs), 1)

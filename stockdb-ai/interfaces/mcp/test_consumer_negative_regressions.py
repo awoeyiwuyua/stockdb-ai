@@ -47,11 +47,12 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 class ConsumerNegativeRegressions(unittest.TestCase):
     def setUp(self):
-        # Reset gates and states between tests
-        br.THS_GATE.reset()
-        br.EM_GATE.reset()
-        dict.__setitem__(r._em_client_state(), "cooldown_until", 0.0)
-        dict.__setitem__(r._em_client_state(), "backoff_streak", 0)
+        # Keep synthetic WAF failures local, including the status probe's fail_at.
+        for gate in (br.THS_GATE, br.EM_GATE):
+            self.enterContext(patch.object(gate, "_state", br.ProviderGateState()))
+            self.enterContext(patch.object(gate, "_generation", 0))
+        client = r._EmClientStateDict(cooldown_until=0.0, backoff_streak=0)
+        self.enterContext(patch.object(r, "_EM_LAST_STATE", r._EmLastState(_client_state=client)))
 
     def _full_cache_inspection(self, archive_status=None):
         key = 'CN/board/ths/885809'

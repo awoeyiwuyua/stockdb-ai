@@ -2521,6 +2521,31 @@ class _DiagTests(_OpsTestCase):
 class _SyncFailureTests(_OpsTestCase):
     """0.8.17：同步器认证/连接失败识别（退出码 0 但失败 → 不再掩盖成 None>0 崩溃）。"""
 
+    @mock.patch.dict(os.environ, {"STOCKDB_NATIVE_SYNC": "1"})
+    def test_native_service_never_runs_legacy_updater(self):
+        from interfaces.web.handlers import Handler
+        with mock.patch.object(app.subprocess, "run") as update, mock.patch.object(app, "container_stop") as stop:
+            app.run_sync(hot=False)
+            update.assert_not_called()
+            stop.assert_not_called()
+        for method in (Handler._sync, Handler._container_restart):
+            handler = mock.Mock()
+            method(handler)
+            self.assertEqual(handler._send.call_args.args[0], 409)
+        with mock.patch.object(app, "data_latest_date", return_value="20261221"):
+            self.assertTrue(app.container_state()["ok"])
+        with mock.patch.dict(os.environ, {"STOCKDB_SYNC_LOG": ""}):
+            self.assertFalse(app.sync_capability()["ok"])
+
+    def test_native_engine_version_uses_service_log(self):
+        from storage.providers import free_stockdb
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "native.log"
+            with mock.patch.dict(os.environ, {"STOCKDB_NATIVE_SYNC": "1", "STOCKDB_NATIVE_LOG": str(log)}):
+                self.assertIsNone(free_stockdb.engine_version_info(force=True))
+                log.write_text("stockdb-server 0.3.5-stockdb\nstockdb-server v 0.9.9\n", encoding="utf8")
+                self.assertEqual(free_stockdb.engine_version_info(force=True)["version"], "0.9.9")
+
     def test_auth_failed_recognized(self):
         """auth failed 输出 → 明确失败原因。"""
         out = ("[log] 正在验证设备状态...\n"
@@ -2537,6 +2562,124 @@ class _SyncFailureTests(_OpsTestCase):
         out = "[progress] 83.4% 233.68/280.20 MB ... [file] 16/16 ok"
         self.assertIsNone(app._sync_failure_reason(out))
         self.assertIsNone(app._sync_failure_reason(""))
+
+    def _run_updater(self, *, hot, stdout="", stderr="", ready=True, code=0,
+                     error=None, busy=False, problems=None, trigger="manual"):
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            def stub(name, result=None):
+                return stack.enter_context(mock.patch.object(app, name, return_value=result))
+            stack.enter_context(mock.patch.object(app, "_sync_state", {}))
+            stack.enter_context(mock.patch.object(app, "_last_verify_result", None))
+            stack.enter_context(mock.patch.object(app, "_last_sync_stdout", ""))
+            update = stack.enter_context(mock.patch.object(app.subprocess, "run", side_effect=error,
+                return_value=mock.Mock(stdout=stdout, stderr=stderr, returncode=code)))
+            sediment = stack.enter_context(mock.patch("services.warehouse_tasks.maybe_catchup_sediment"))
+            stub("container_state", {"status": "running"})
+            stub("container_stop")
+            start = stub("container_start")
+            stub("stockdb_proc_alive", ready).side_effect = [busy, ready]
+            wait = stub("wait_stockdb_ready", ready)
+            stub("data_latest_date", "20261015")
+            stub("_expected_latest_date", "20261016")
+            retry = stub("_arm_stale_retry")
+            history = stub("append_history")
+            verify = stub("_verify_data", problems or [])
+            reload = stub("reload_stockdb", ["1"])
+            stub("container_restart")
+            schedule = {"last_trigger": {"exit": None if trigger == "scheduled" else -1},
+                        "retry_pending": "queued", "stale_retry_pending": "queued"}
+            stub("load_schedule", schedule)
+            write = stub("_write_schedule")
+            app.run_sync(hot=hot, trigger=trigger)
+            if busy:
+                update.assert_not_called()
+            if "授权失败" in stdout + stderr:
+                write.assert_called_once()
+                self.assertIsNone(schedule["retry_pending"])
+                self.assertIsNone(schedule["stale_retry_pending"])
+                self.assertFalse(schedule["last_trigger"]["retryable"])
+                self.assertEqual(schedule["last_trigger"]["exit"], -1)
+            history.assert_called_once()
+            row = history.call_args.args[0]
+            self.assertFalse(app._sync_state["running"])
+            self.assertEqual(row["exit_code"], app._sync_state["exit_code"])
+            self.assertEqual(start.called, not hot)
+            self.assertEqual(wait.called, not hot)
+            if row["exit_code"] != 0:
+                if not problems:
+                    verify.assert_not_called()
+                    reload.assert_not_called()
+                sediment.assert_not_called()
+            return row, retry.called
+
+    def test_device_rejection_is_failure_even_on_zero_exit(self):
+        for hot in (True, False):
+            for stream in ("stdout", "stderr"):
+                with self.subTest(hot=hot, stream=stream):
+                    row, retried = self._run_updater(hot=hot, **{
+                        stream: "[log] 未初始化验证\\n[log] error: auth failed, 状态:授权失败"})
+                    self.assertNotEqual(row["exit_code"], 0)
+                    self.assertEqual(row["updater_exit_code"], 0)
+                    self.assertEqual(row["verified"], "skipped")
+                    self.assertIn("设备授权失败", row["reason"])
+                    self.assertFalse(retried)
+                    self.assertIsNone(row["warn"])
+
+    def test_strict_start_timeout_preserves_auth_failure(self):
+        row, _ = self._run_updater(hot=False, stderr="状态:授权失败", ready=False)
+        self.assertIn("设备授权失败", row["reason"])
+        self.assertIn("未就绪", row["reason"])
+
+    def test_strict_start_requires_readiness(self):
+        row, _ = self._run_updater(hot=False, ready=False)
+        self.assertNotEqual(row["exit_code"], 0)
+        self.assertIn("未就绪", row["reason"])
+
+    def test_network_failure_remains_retryable(self):
+        row, retried = self._run_updater(hot=True, stdout="状态:网络不通 error: auth failed")
+        self.assertNotEqual(row["exit_code"], 0)
+        self.assertTrue(retried)
+
+    def test_updater_nonzero_exit_preserved(self):
+        row, _ = self._run_updater(hot=False, code=7)
+        self.assertEqual(row["exit_code"], 7)
+        self.assertEqual(row["updater_exit_code"], 7)
+
+    def test_successful_update_not_misclassified(self):
+        for hot in (True, False):
+            row, _ = self._run_updater(hot=hot, stdout="Success: 同步已 100% 完成")
+            self.assertEqual(row["exit_code"], 0)
+            self.assertIsNone(row["reason"])
+            self.assertEqual(row["verified"], "pass")
+
+    def test_strict_exception_still_releases_pause(self):
+        for err in (OSError("updater missing"), app.subprocess.TimeoutExpired("updater", 1)):
+            row, _ = self._run_updater(hot=False, error=err)
+            self.assertEqual(row["exit_code"], -1)
+            self.assertIn("同步异常", row["reason"])
+            self.assertIsNone(row["updater_exit_code"])
+
+    def test_strict_busy_skips_updater(self):
+        row, _ = self._run_updater(hot=False, busy=True)
+        self.assertIn("已取消严格同步", row["reason"])
+
+    def test_strict_success_needs_actual_data(self):
+        row, _ = self._run_updater(hot=False, problems=["日K 无数据"])
+        self.assertEqual(row["verified"], "fail")
+        self.assertNotEqual(row["exit_code"], 0)
+
+    def test_device_denial_cancels_queued_retries_and_is_not_interrupted(self):
+        for trigger in ("scheduled", "scheduled-retry", "scheduled-stale-retry", "manual"):
+            row, retried = self._run_updater(hot=True, stdout="状态:授权失败", trigger=trigger)
+            self.assertFalse(retried)
+            row.update(duration_sec=5.0, data_latest=None)
+            classification = app.sync_failure_class(row, day_has_success=True)
+            self.assertEqual(classification["class"], "data_source_error")
+            self.assertTrue(classification["needs_action"])
+
+    def test_initialization_hint_followed_by_success(self):
+        self.assertIsNone(app._sync_failure_reason("未初始化验证\nSuccess: 同步已 100% 完成"))
 
     def test_downloads_none_comparison_safe(self):
         """downloads=None（未打印数量）不再参与 > 比较（0.8.16 事故回归）。"""

@@ -26,7 +26,10 @@ class RecordsTest(unittest.TestCase):
     def test_append_and_recent(self):
         records.append({"date": "20260814", "task": "close", "ok": True, "metrics": {"n_samples": 47}})
         records.append({"date": "20260813", "task": "collect", "ok": False, "reason": "x"})
-        recs = records.recent(10)
+        # 业务日固定，查询窗口也固定在样例当天。
+        with mock.patch.object(records, "datetime") as clock:
+            clock.now.return_value = datetime(2026, 8, 14)
+            recs = records.recent(10)
         self.assertEqual(len(recs), 2)
         self.assertEqual(recs[0]["date"], "20260814")  # 日期最新在前
         self.assertEqual(recs[0]["metrics"]["n_samples"], 47)

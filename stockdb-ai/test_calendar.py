@@ -200,11 +200,14 @@ class EmbeddedTableMatchesUpstreamTests(unittest.TestCase):
     未安装则跳过（运行期零依赖是本项目的纪律，库只在维护期用）。
     """
 
-    def _lib_holidays(self, calendar_name: str, year: int) -> list[str]:
+    def _lib_holidays(self, calendar_name: str, year: int, through: datetime.date) -> list[str]:
         import exchange_calendars as xcals
         cal = xcals.get_calendar(calendar_name)
-        d = max(datetime.date(year, 1, 1), cal.first_session.date())
-        end = min(datetime.date(year, 12, 31), cal.last_session.date())
+        # 库的 last_session 会随运行日期移动；核对完整的快照覆盖期。
+        d = datetime.date(year, 1, 1)
+        end = min(datetime.date(year, 12, 31), through)
+        self.assertLessEqual(cal.first_session.date(), d)
+        self.assertGreaterEqual(cal.last_session.date(), end)
         out = []
         while d <= end:
             if d.weekday() < 5 and not cal.is_session(d):
@@ -212,23 +215,24 @@ class EmbeddedTableMatchesUpstreamTests(unittest.TestCase):
             d += datetime.timedelta(days=1)
         return out
 
-    def _check(self, calendar_name: str, embedded: dict, years):
+    def _check(self, calendar_name: str, snapshot: cm.MarketCalendar, first_year: int):
         try:
             import exchange_calendars  # noqa: F401
         except ImportError:
             self.skipTest("exchange_calendars 未安装（维护期依赖，可选）")
+        through = datetime.date.fromisoformat(snapshot.through)
+        years = range(first_year, through.year + 1)
+        self.assertEqual(set(snapshot.holidays), {str(year) for year in years})
         for year in years:
-            y = str(year)
-            if y not in embedded:
-                continue
-            self.assertEqual(sorted(embedded[y]), self._lib_holidays(calendar_name, year),
-                             f"{calendar_name} {y} 内嵌表与库不一致")
+            expected = self._lib_holidays(calendar_name, year, through)
+            self.assertEqual(sorted(snapshot.holidays[str(year)]), expected,
+                             f"{calendar_name} {year} 内嵌表与库不一致")
 
     def test_xshg_embedded_matches_library(self):
-        self._check("XSHG", cm.XSHG_HOLIDAYS, (2024, 2025, 2026))
+        self._check("XSHG", cm.SH, 2024)
 
     def test_xhkg_embedded_matches_library(self):
-        self._check("XHKG", cm.XHKG_HOLIDAYS, (2026, 2027))
+        self._check("XHKG", cm.HK, 2026)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,15 @@
+appname               = free-stockdb
+version               = 0.9.9
+display_name          = Free-StockDB
+desc                  = """free-stockdb 原生 Linux x86_64 量化行情数据底座：内置 stockdb 引擎（7899 端口）、数据更新同步器（每日 15:50 自动同步 + 防损坏回退）与资产状态面板（7898 端口）。"""
+platform              = x86
+source                = thirdparty
+maintainer            = hello245m
+maintainer_url        = https://github.com/hello245m/free-stockdb
+distributor           = local
+distributor_url       = https://github.com/hello245m/free-stockdb
+ctl_stop              = true
+service_port          = 7898
+checkport             = true
+desktop_uidir         = ui
+desktop_applaunchname = free-stockdb.Application
