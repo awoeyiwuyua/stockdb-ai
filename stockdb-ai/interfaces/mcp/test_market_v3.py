@@ -112,6 +112,30 @@ def _stub_engine_rows(code, start, end, *, timeout=15.0):
     return rows
 
 
+class NativeFinalityTests(unittest.TestCase):
+    def test_native_sync_requires_verified_date_and_live_engine(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "native.log"
+            with mock.patch.dict(os.environ, {"STOCKDB_NATIVE_SYNC": "1", "STOCKDB_SYNC_LOG": str(path)}), \
+                    mock.patch.object(v3.HEALTH, "peek", return_value={"ok": True, "latest": "20261023"}) as health:
+                self.assertEqual(v3.sync_successes(), [])
+                progress = "2026-10-23 15:52:53  [log] Success: 同步已 100% 完成！\n"
+                event = "2026-10-23 15:52:54  Success: 同步已 100% 完成，remote1 重载及当日日线 20261023 已验证\n"
+                path.write_text(progress + event.replace("20261023", "20261022"), encoding="utf8")
+                self.assertEqual(v3.sync_successes(), [])
+                path.write_text(event.replace("15:52", "14:52"), encoding="utf8")
+                self.assertEqual(v3._bar_state_for("20261023", "20261023"), "unknown")
+                path.write_text(progress + event, encoding="utf8")
+                self.assertEqual(v3.sync_successes(), [("2026-10-23", "15:52:54")])
+                self.assertEqual(v3._bar_state_for("20261023", "20261023"), "final")
+                for latest in (None, "20261022"):
+                    health.return_value = {"ok": bool(latest), "latest": latest}
+                    self.assertEqual(v3._bar_state_for("20261023", "20261023"), "unknown")
+                path.unlink()
+                self.assertEqual(v3.sync_successes(), [])
+
+
 class V3TestCase(unittest.TestCase):
     """公共桩化：目录/引擎/健康/同步日志全部注入，测试间快照仓清空。"""
 

@@ -531,12 +531,19 @@ _SYNC_SUCCESS_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}).*Success: 同步已 100% 完成")
 
 
+_NATIVE_SYNC_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) +Success: 同步已 100% 完成，"
+    r"remote1 重载及当日日线 (\d{8}) 已验证$")
+
+
 def _sync_log_path() -> Path:
+    if path := os.environ.get("STOCKDB_SYNC_LOG"):
+        return Path(path)
     try:
         import config
         return Path(config.DATA_DIR) / "sync.log"
     except Exception:  # noqa: BLE001 - 裁剪部署无 config
-        return Path(os.environ.get("STOCKDB_SYNC_LOG", "/data/sync.log"))
+        return Path("/data/sync.log")
 
 
 def sync_successes() -> list[tuple[str, str]]:
@@ -547,18 +554,26 @@ def sync_successes() -> list[tuple[str, str]]:
     而非当前时刻）。
     """
     now = time.time()
-    if now - _sync_log_cache["at"] < 60.0:
-        return _sync_log_cache["successes"]
+    path = _sync_log_path()
+    native = os.environ.get("STOCKDB_NATIVE_SYNC") == "1"
+    if native and not os.environ.get("STOCKDB_SYNC_LOG"):
+        return []
     successes: list[tuple[str, str]] = []
     try:
-        with open(_sync_log_path(), "r", encoding="utf-8", errors="replace") as fh:
+        st = path.stat()
+        key = (str(path), native, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        if _sync_log_cache.get("key") == key and now - _sync_log_cache["at"] < 60.0:
+            return _sync_log_cache["successes"]
+        pattern = _NATIVE_SYNC_RE if native else _SYNC_SUCCESS_RE
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
-                m = _SYNC_SUCCESS_RE.match(line.strip())
-                if m:
+                m = pattern.match(line.strip())
+                # 独立部署只接受原生同步器在重载和当日日线读回之后写入的完整事件。
+                if m and (not native or m.group(1).replace("-", "") == m.group(3)):
                     successes.append((m.group(1), m.group(2)))
     except OSError:
-        successes = []
-    _sync_log_cache.update(at=now, successes=successes)
+        return []
+    _sync_log_cache.update(key=key, at=now, successes=successes)
     return successes
 
 
@@ -873,8 +888,10 @@ def _bars_finality_evidence() -> str:
     （镜像页「数据更新至」声明 + 同步日志）。final 行的依据链 =
     该发布机制 + （同日行：当日 ≥15:00 的成功同步记录 / 更早行：后续交易日已在库）。
     """
+    log_source = ("native post-reload daily readback" if os.environ.get("STOCKDB_NATIVE_SYNC") == "1"
+                  else "configured sync log" if os.environ.get("STOCKDB_SYNC_LOG") else "sync log /data/sync.log")
     evidence = ("engine daily bars are populated exclusively by the post-close "
-                "incremental sync tool (数据更新; sync log /data/sync.log; "
+                f"incremental sync tool (数据更新; {log_source}; "
                 "mirror publishes completed trading days only)")
     successes = sync_successes()
     if successes:
@@ -942,6 +959,11 @@ def _bar_state_for(max_row_date: str, latest: str | None) -> str:
     """
     if latest is not None and max_row_date < latest:
         return "final"
+    if os.environ.get("STOCKDB_NATIVE_SYNC") == "1":
+        # 纯指数 latest 可能来自日历，须另查引擎读回。已有快照重放不重新计算。
+        health = HEALTH.peek()
+        if not health.get("ok") or (health.get("latest") or "") < max_row_date:
+            return "unknown"
     for day, ts in reversed(sync_successes()):
         if day.replace("-", "") == max_row_date and ts >= "15:00:00":
             return "final"

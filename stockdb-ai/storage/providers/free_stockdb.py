@@ -104,7 +104,7 @@ def fetch(path: str, timeout: float = 10.0, breaker: bool = False,
 # （发行包二进制内含 `0.3.5-stockdb`；按 mtime/size 缓存，读 3MB 一次可忽略）。
 # 该值 = 实际在跑的二进制版本，是与上游 release tag 比较的**同类**版本线
 # （对比此前拿面板 WEBUI_VERSION 去比上游引擎 tag —— 两条互不相干的版本线）。
-_ENGINE_VERSION_RE = re.compile(r"stockdb-server\s+([0-9][0-9A-Za-z.\-]*)")
+_ENGINE_VERSION_RE = re.compile(r"stockdb-server\s+(?:v\s*)?([0-9][0-9A-Za-z.\-]*)")
 _BINARY_VERSION_RE = re.compile(rb"(\d+\.\d+\.\d+(?:-[A-Za-z][A-Za-z0-9]*)?)")
 
 
@@ -170,7 +170,8 @@ def engine_version_info(*, ttl: float = _ENGINE_CACHE_TTL, force: bool = False) 
     "detail": 依据, "log": 日志路径}；两来源都拿不到 → None（不抛）。
     缓存 60s；日志或二进制的 mtime/size 变化即失效（换引擎后立刻反映）。
     """
-    log_path = str(config.STOCKDB_LOG_FILE)
+    native = os.environ.get("STOCKDB_NATIVE_SYNC") == "1"
+    log_path = os.environ.get("STOCKDB_NATIVE_LOG", "") if native else str(config.STOCKDB_LOG_FILE)
     try:
         st = os.stat(log_path)
         sig_log = (st.st_mtime, st.st_size)
@@ -187,7 +188,9 @@ def engine_version_info(*, ttl: float = _ENGINE_CACHE_TTL, force: bool = False) 
             and _engine_cache["sig_log"] == sig_log
             and _engine_cache["sig_bin"] == sig_bin):
         return _engine_cache["val"]
-    val = _parse_log_version(log_path) or _parse_binary_version(_ENGINE_BINARY)
+    val = _parse_log_version(log_path)
+    if not val and not native:
+        val = _parse_binary_version(_ENGINE_BINARY)
     if val is not None:
         val["log"] = log_path
     _engine_cache.update(at=now, sig_log=sig_log, sig_bin=sig_bin, val=val)

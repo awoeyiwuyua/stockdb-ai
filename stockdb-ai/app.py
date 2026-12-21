@@ -405,7 +405,7 @@ SYNC_CLASS_LABELS = {
 _NETWORK_KEYWORDS = ("超时", "timeout", "timed out", "网络", "连接", "502", "403", "404")
 _INTERRUPTED_MAX_SEC = 30.0
 _WAIT_REASON_KEYWORDS = ("数据源失败", "镜像", "未发布")
-_FATAL_REASON_KEYWORDS = ("认证失败", "auth failed", "权限", "拒绝")
+_FATAL_REASON_KEYWORDS = ("认证失败", "授权失败", "auth failed", "权限", "拒绝")
 
 
 def _reason_nature(reason) -> str:
@@ -499,7 +499,8 @@ def sync_failure_class(record: dict, *, has_later_success: bool = False,
         return _out("self_healed", False, detail)
     # 3) 打断：手动短失败 + 当日有成功；或验证未通过 + 当日有成功
     #    （NAS 09-07 21:58：22:00 部署重启打断的手动重试，当日 21:54 已有成功）
-    if day_has_success and (short_manual or _reason_nature(reason) == "interrupt"):
+    nature = _reason_nature(reason)
+    if day_has_success and ((short_manual and nature != "fatal") or nature == "interrupt"):
         return _out("run_interrupted", False,
                     f"运行 {duration:.1f}s 后失败（容器重启/部署打断）；"
                     f"当日已有成功运行，数据不受影响")
@@ -879,15 +880,25 @@ def _clear_stale_retry_pending() -> None:
             pass
 
 
-def _update_schedule_trigger_exit(exit_code, retry: bool = False) -> None:
+def _update_schedule_trigger_exit(exit_code, retry: bool = False, *,
+                                  scheduled: bool = True, retryable: bool = True) -> None:
     """run_sync 结束后回填最近一次定时触发的 exit 码（retry 记录随 last_trigger 保留）。"""
     with _schedule_lock:
         try:
             cfg = load_schedule()
-            if cfg["last_trigger"] and cfg["last_trigger"].get("exit") is None:
-                cfg["last_trigger"]["exit"] = exit_code
+            last = cfg.get("last_trigger")
+            pending = scheduled and last and last.get("exit") is None
+            if pending:
+                last["exit"] = exit_code
                 if retry:
-                    cfg["last_trigger"]["retry"] = True
+                    last["retry"] = True
+            if not retryable:
+                # 人工补同步也可能确认设备拒绝，取消本轮遗留重试。
+                # 下一次正常计划会生成新的 last_trigger，不影响定时配置。
+                if last and last.get("exit") not in (None, 0):
+                    last["retryable"] = False
+                cfg["retry_pending"] = cfg["stale_retry_pending"] = None
+            if pending or not retryable:
                 _write_schedule(cfg)
         except Exception:
             pass
@@ -938,6 +949,9 @@ def parse_sync_counts(stdout: str) -> dict:
     return {"downloads": d, "deletes": r}
 
 
+_DEVICE_AUTH_FAILURE = "设备授权失败，请检查数据源授权及初始化状态"
+
+
 def _sync_failure_reason(stdout: str) -> str | None:
     """从同步器输出识别数据源失败（0.8.17）。
 
@@ -947,7 +961,9 @@ def _sync_failure_reason(stdout: str) -> str | None:
     返回失败原因文本；无失败迹象 → None。
     """
     text = stdout or ""
-    if "auth failed" in text:
+    if "授权失败" in text or ("未初始化验证" in text and "同步已 100% 完成" not in text):
+        return _DEVICE_AUTH_FAILURE
+    if "auth failed" in text.lower():
         return "认证失败（auth failed），请检查数据源授权"
     if "状态:连接失败" in text or "连接失败" in text:
         return "数据源连接失败，请检查网络/数据源可用性"
@@ -1437,6 +1453,11 @@ def container_state(force: bool = False) -> dict:
     进程探测在 4s 心跳中频繁触发：5 秒缓存；同步流程里停/启后的状态校验传
     force=True 绕过缓存（否则可能读到停服前的 running 漏掉补启）。
     """
+    if os.environ.get("STOCKDB_NATIVE_SYNC") == "1":
+        # 原生引擎属于飞牛，容器内没有对应的 PID 文件。
+        ready = bool(data_latest_date(force=force))
+        return {"ok": ready, "status": "running" if ready else "unavailable",
+                "note": "飞牛原生服务" if ready else "飞牛原生日线不可读", "started": None}
     now = time.time()
     if not force and _container_state_cache["val"] is not None and now - _container_state_cache["at"] < 5:
         return _container_state_cache["val"]
@@ -1592,6 +1613,9 @@ def run_sync(hot: bool = True, trigger: str = "manual", retry: bool = False) -> 
     trigger=manual|scheduled|scheduled-retry：记录触发来源（手动按钮 / 定时线程 /
     定时失败后的自动重试），写入同步历史，便于回看"某次同步是不是定时自动跑的"。
     """
+    if os.environ.get("STOCKDB_NATIVE_SYNC") == "1":
+        log("同步由飞牛原生服务管理，未调用容器内更新器")
+        return
     if not _sync_lock.acquire(blocking=False):
         return  # 已在同步中
     _sync_state.update(running=True, exit_code=None, last_start=time.time(), last_end=None,
@@ -1600,11 +1624,14 @@ def run_sync(hot: bool = True, trigger: str = "manual", retry: bool = False) -> 
     global _last_sync_stdout, _last_verify_result
     _last_sync_stdout = ""
     _last_verify_result = None
+    updater_exit = None
+    retry_transport = False
+    device_denied = False
+    before_date = None
     try:
         log(f"=== 同步开始 {now()}（{'热更新' if hot else '严格模式(停服)'}｜{'定时' if trigger.startswith('scheduled') else '手动'}{'·重试' if retry else ''}）===")
 
         # 0. 同步前抓全市场最新交易日（作为同步后验证基准；绕过 TTL 缓存）
-        before_date = None
         try:
             before_date = data_latest_date(force=True)
             if before_date:
@@ -1616,13 +1643,10 @@ def run_sync(hot: bool = True, trigger: str = "manual", retry: bool = False) -> 
         if not hot:
             _sync_state["phase"] = "stopping"
             log("→ 停止 stockdb 进程 ...")
-            try:
-                if container_state(force=True).get("status") == "running":
-                    container_stop()
-                else:
-                    log("  （stockdb 已处于停止状态）")
-            except Exception as exc:
-                log(f"  ⚠️ 停止失败，继续同步（风险：数据卷并发写）：{exc}")
+            # 即使进程已退出也要暂停监督器，避免同步期间自动拉起。
+            container_stop()
+            if stockdb_proc_alive():
+                raise RuntimeError("停止 stockdb 失败，已取消严格同步")
         else:
             st = container_state(force=True)
             if st["status"] == "running":
@@ -1652,110 +1676,111 @@ def run_sync(hot: bool = True, trigger: str = "manual", retry: bool = False) -> 
         for line in (proc.stderr or "").splitlines():
             log(f"  [err] {line}")
         _last_sync_stdout = proc.stdout or ""
-        _sync_state["exit_code"] = proc.returncode
-        if proc.returncode != 0:
-            _sync_state["fail_reason"] = f"同步器异常退出（code {proc.returncode}）"
-        log(f"→ 数据更新退出码 {proc.returncode}")
+        # 原始退出码留作审计。控制台和调度器使用本次任务的实际结果。
+        updater_exit = proc.returncode
+        _sync_state["exit_code"] = updater_exit
+        log(f"→ 数据更新退出码 {updater_exit}")
+        failure = _sync_failure_reason(f"{_last_sync_stdout}\n{proc.stderr or ''}")
+        if failure:
+            _sync_state["exit_code"] = updater_exit or -1
+            _sync_state["fail_reason"] = f"数据源失败：{failure}"
+            _last_verify_result = "skipped"
+            # 旧版更新器在临时连接失败时也可能输出 auth failed。
+            # 保留其有限重试，明确拒绝设备授权则不归类为“镜像晚到”。
+            device_denied = failure == _DEVICE_AUTH_FAILURE
+            retry_transport = updater_exit == 0 and not device_denied
+            log(f"  ⚠️ 数据源失败（{failure}），跳过完整性验证")
+        elif updater_exit != 0:
+            _sync_state["fail_reason"] = f"同步器异常退出（code {updater_exit}）"
+            _last_verify_result = "skipped"
 
-        # 3. 热更新模式：验证数据完整性（此时 stockdb 仍在运行）
-        if hot:
-            if proc.returncode == 0:
-                _sync_state["phase"] = "verifying"
-                # 0.8.17：同步器对认证/连接失败也返回 0——先识别失败输出，
-                # 避免把"auth failed"当成成功进入验证（并触发 None>0 崩溃）
-                failure = _sync_failure_reason(_last_sync_stdout)
-                if failure:
-                    _sync_state["fail_reason"] = f"数据源失败：{failure}"
-                    _last_verify_result = "skipped"
-                    log(f"  ⚠️ 数据源失败（{failure}），跳过完整性验证")
-                    log("  → 同步未执行，数据保持原状（恢复认证后重试）")
+        # 3. 热更新成功才重载并验证，严格同步在下一步恢复服务。
+        if hot and _sync_state["exit_code"] == 0:
+            _sync_state["phase"] = "verifying"
+            log("→ 热更新完成，验证数据完整性 ...")
+            # 上游新架构（多点数据源）下增量下载进 data1/LevelDB，
+            # 运行中的 stockdb 进程仍持旧快照。优先用上游 reload 命令热重载
+            # （零中断）；reload 不可用（老版本/连接失败）则降级重启。
+            # 无新文件（downloads=0）时数据未变，跳过加载。
+            counts = parse_sync_counts(_last_sync_stdout)
+            downloads = counts.get("downloads")
+            # 0.8.17 修复：downloads=None（同步器未打印数量）时禁止比较——
+            # 旧写法 counts.get("downloads", 0) > 0 在 key 存在值为 None 时
+            # 抛 "'>' not supported between instances of 'NoneType' and 'int'"
+            # （2026-08-16 auth failed 事故：认证失败被掩盖成同步异常）
+            if downloads is None or downloads > 0:
+                _sync_state["phase"] = "restarting"
+                reloaded = reload_stockdb()
+                if reloaded:
+                    _sync_state["phase"] = "verifying"
+                    log(f"  ✅ stockdb 热重载成功（remote {','.join(reloaded)}），零中断")
                 else:
-                    log("→ 热更新完成，验证数据完整性 ...")
-                # 上游新架构（多点数据源）下增量下载进 data1/LevelDB，
-                # 运行中的 stockdb 进程仍持旧快照。优先用上游 reload 命令热重载
-                # （零中断）；reload 不可用（老版本/连接失败）则降级重启。
-                # 无新文件（downloads=0）时数据未变，跳过加载。
-                counts = parse_sync_counts(_last_sync_stdout)
-                downloads = counts.get("downloads")
-                # 0.8.17 修复：downloads=None（同步器未打印数量）时禁止比较——
-                # 旧写法 counts.get("downloads", 0) > 0 在 key 存在值为 None 时
-                # 抛 "'>' not supported between instances of 'NoneType' and 'int'"
-                # （2026-08-16 auth failed 事故：认证失败被掩盖成同步异常）
-                if failure:
-                    pass  # 数据源失败：不重启不验证（fail_reason 已置，_last_verify_result=skipped）
-                elif downloads is None or downloads > 0:
-                    _sync_state["phase"] = "restarting"
-                    reloaded = reload_stockdb()
-                    if reloaded:
-                        _sync_state["phase"] = "verifying"
-                        log(f"  ✅ stockdb 热重载成功（remote {','.join(reloaded)}），零中断")
-                    else:
-                        log("→ reload 不可用（老版本/命令失败），降级重启 stockdb 加载新快照 ...")
-                        try:
-                            container_restart()
-                            log("  ✅ stockdb 已重启")
-                            if not wait_stockdb_ready():
-                                log("  ⚠️ 重启后服务未在 60s 内就绪，验证可能失败")
-                        except Exception as exc:
-                            log(f"  ❌ 重启失败：{exc}")
-                        _sync_state["phase"] = "verifying"
-                if failure:
-                    pass  # 数据源失败：跳过完整性验证
-                else:
-                    problems = _verify_data(before_date)
-                    if problems:
-                        _last_verify_result = "fail"
-                        _sync_state["fail_reason"] = "数据完整性验证未通过"
-                        log(f"  ⚠️ 完整性验证未通过：{problems}")
-                        log("  → 数据异常，自动重启 stockdb 止损 ...")
-                        try:
-                            container_restart()
-                            log("  ✅ stockdb 已重启")
-                        except Exception as exc:
-                            log(f"  ❌ 重启失败：{exc}")
-                    else:
-                        _last_verify_result = "pass"
-                        log("  ✅ 数据完整性验证通过（股票代码 + 抽样日K/复权/分钟K）")
-            else:
-                _last_verify_result = "skipped"
-                log("  ⚠️ 同步退出码非 0，跳过完整性验证")
-                # 同步失败时确保服务仍在（可能中途被手动停过）；force 绕过缓存
-                if container_state(force=True).get("status") != "running":
+                    log("→ reload 不可用（老版本/命令失败），降级重启 stockdb 加载新快照 ...")
                     try:
-                        container_start()
-                        log("  → 已尝试重新启动 stockdb")
+                        container_restart()
+                        log("  ✅ stockdb 已重启")
+                        if not wait_stockdb_ready():
+                            log("  ⚠️ 重启后服务未在 60s 内就绪，验证可能失败")
                     except Exception as exc:
-                        log(f"  ❌ 启动失败：{exc}")
+                        log(f"  ❌ 重启失败：{exc}")
+                    _sync_state["phase"] = "verifying"
 
-        # 4.（严格模式）重启服务；热更新若中途发现服务没跑也补启
-        if not hot:
-            _sync_state["phase"] = "restarting"
-            log("→ 启动 stockdb 进程 ...")
-            try:
-                container_start()
-                log("  ✅ stockdb 已启动")
-            except Exception as exc:
-                log(f"  ❌ 启动失败：{exc}")
-        elif container_state(force=True).get("status") in ("exited", "not-found"):
-            _sync_state["phase"] = "restarting"
-            log("→ 热更新收尾：stockdb 未在运行，尝试启动 ...")
-            try:
-                container_start()
-                log("  ✅ stockdb 已启动")
-            except Exception as exc:
-                log(f"  ❌ 启动失败：{exc}")
-
-        log(f"=== 同步结束 {now()} ===")
-        _sync_state["last_end"] = time.time()
     except Exception as exc:
         log(f"❌ 同步异常：{exc}")
         _sync_state["exit_code"] = -1
         _sync_state["fail_reason"] = f"同步异常：{exc}"
+        _last_verify_result = "skipped"
     finally:
+        # 严格同步即使读取配置、运行更新器超时或抛错，也要解除暂停。
+        try:
+            if not hot or container_state(force=True).get("status") in ("stopped", "exited", "not-found"):
+                _sync_state["phase"] = "restarting"
+                log("→ 启动 stockdb 进程 ...")
+                container_start()
+                if not wait_stockdb_ready(timeout=300) or not stockdb_proc_alive():
+                    raise RuntimeError("stockdb 进程或行情接口未就绪")
+                log("  ✅ stockdb 已启动")
+        except Exception as exc:
+            _sync_state["exit_code"] = _sync_state["exit_code"] or -1
+            previous = _sync_state.get("fail_reason")
+            reason = f"启动失败：{exc}"
+            _sync_state["fail_reason"] = f"{previous}。{reason}" if previous else reason
+            _last_verify_result = "skipped"
+            log(f"  ❌ {reason}")
+
+        if _sync_state["exit_code"] == 0:
+            _sync_state["phase"] = "verifying"
+            try:
+                problems = _verify_data(before_date)
+            except Exception as exc:
+                problems = [str(exc)]
+            if problems:
+                _last_verify_result = "fail"
+                _sync_state["exit_code"] = -1
+                _sync_state["fail_reason"] = "数据完整性验证未通过"
+                log(f"  ⚠️ 完整性验证未通过：{problems}")
+                if hot:
+                    try:
+                        container_restart()
+                        log("  → 已请求重启 stockdb")
+                    except Exception as exc:
+                        log(f"  ❌ 重启失败：{exc}")
+            else:
+                _last_verify_result = "pass"
+                log("  ✅ 数据完整性验证通过（股票代码 + 抽样日K）")
+
+        log(f"=== 同步结束 {now()} ===")
+        scheduled = trigger.startswith("scheduled")
+        if scheduled or device_denied:
+            _update_schedule_trigger_exit(_sync_state.get("exit_code"), retry=retry,
+                                          scheduled=scheduled, retryable=not device_denied)
         # 记录同步历史（时间/触发来源/模式/结果/耗时/下载删除数/数据最新日期/失败原因）
         try:
             counts = parse_sync_counts(_last_sync_stdout)
-            after_date = data_latest_date(force=True)
+            try:
+                after_date = data_latest_date(force=True)
+            except Exception:
+                after_date = None
             effective = _sync_effective(before_date, after_date, counts)
             warn = None
             if _sync_state.get("exit_code") == 0 and not effective:
@@ -1765,6 +1790,7 @@ def run_sync(hot: bool = True, trigger: str = "manual", retry: bool = False) -> 
                 "trigger": _sync_state.get("trigger", "manual"),
                 "mode": "hot" if hot else "strict",
                 "exit_code": _sync_state.get("exit_code"),
+                "updater_exit_code": updater_exit,
                 "reason": _sync_state.get("fail_reason"),
                 "downloads": counts.get("downloads"),
                 "deletes": counts.get("deletes"),
@@ -1774,14 +1800,12 @@ def run_sync(hot: bool = True, trigger: str = "manual", retry: bool = False) -> 
                 "data_latest": after_date,
                 "warn": warn,
             })
-            if _sync_state.get("trigger", "").startswith("scheduled"):
-                _update_schedule_trigger_exit(_sync_state.get("exit_code"), retry=retry)
         except Exception:
             pass
         # 0.10.13 数据晚到自愈（两钩子，各自容错，不影响同步收尾）：
         # ① exit 0 但数据未到应至交易日（镜像晚发布）→ 登记滞后自检重试；
         # ② 数据前进 → 仓库补沉淀（水印落后时触发，幂等单飞）
-        if _sync_state.get("exit_code") == 0:
+        if _sync_state.get("exit_code") == 0 or retry_transport:
             try:
                 expected = _expected_latest_date()
                 latest_now = data_latest_date(force=True)
@@ -1789,6 +1813,7 @@ def run_sync(hot: bool = True, trigger: str = "manual", retry: bool = False) -> 
                     _arm_stale_retry(latest_now, expected)
             except Exception:
                 pass
+        if _sync_state.get("exit_code") == 0:
             try:
                 from services import warehouse_tasks as _wt
                 _wt.maybe_catchup_sediment()
@@ -1849,7 +1874,8 @@ def scheduler_loop() -> None:
             now = datetime.now()
             today_key = now.strftime("%Y-%m-%d")
             now_hm = now.strftime("%H:%M")
-            if cfg["enabled"] and cfg["times"] and not _sync_state["running"]:
+            if (os.environ.get("STOCKDB_NATIVE_SYNC") != "1"
+                    and cfg["enabled"] and cfg["times"] and not _sync_state["running"]):
                 if cfg["trading_only"] and not is_trading_day(now.date()):
                     # 0.10.18：非交易日必须先睡再 continue——此前直接 continue 跳过
                     # 循环底部的 sleep(30)，周末/节假日整日满核忙转（load_schedule
@@ -1872,7 +1898,7 @@ def scheduler_loop() -> None:
                         kwargs={"hot": True, "trigger": "scheduled"},
                         daemon=True,
                     ).start()
-                else:
+                elif (cfg.get("last_trigger") or {}).get("retryable", True):
                     # 本轮无正常触发 → 检查失败自动重试（登记或到期执行）
                     rp = cfg.get("retry_pending")
                     if rp and now.strftime("%Y-%m-%d %H:%M:%S") >= rp:
@@ -1933,6 +1959,13 @@ def sync_capability() -> dict:
     待重试任务属于"正在进行中的重试计划"，是 warn/info 而非能力缺失，不参与 ok 计算。
     数据卷探测用唯一临时文件（多浏览器并发不互相删除探针），结果缓存 60s。
     """
+    if os.environ.get("STOCKDB_NATIVE_SYNC") == "1":
+        evidence = os.environ.get("STOCKDB_SYNC_LOG", "")
+        readable = os.path.isfile(evidence) and os.access(evidence, os.R_OK)
+        return {"ok": readable, "warn": False, "checks": {
+            "updater": {"detail": "由飞牛 Free-StockDB 原生面板管理"},
+            "source": {"ok": readable, "detail": "原生同步日志可读" if readable else "无法读取原生同步日志"},
+            "writable": {"detail": "由原生服务写入，容器只读同步证据"}}}
     if _cap_cache["val"] is not None and time.time() - _cap_cache["at"] < 60:
         return _cap_cache["val"]
     import tempfile

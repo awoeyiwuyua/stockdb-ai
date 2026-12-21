@@ -1,0 +1,13 @@
+{
+    ".url": {
+        "free-stockdb.Application": {
+            "title": "Free-StockDB",
+            "icon": "images/icon_{0}.png",
+            "type": "url",
+            "protocol": "http",
+            "port": "7898",
+            "url": "/",
+            "allUsers": false
+        }
+    }
+}
